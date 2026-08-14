@@ -2,71 +2,298 @@ name: CI/CD
 
 on:
   push:
-    branches: [main]
-    workflow_dispatch: {}
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+  IMAGE_NAME: ghcr.io/vinay-t007/devops-challenge
 
 jobs:
-  build-and-deploy:
+
+  # ============================================================
+  # BUILD + PUSH TO GHCR
+  # ============================================================
+  build:
+    name: Build and Push Docker Image
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
+
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+
     steps:
+
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Log in to GHCR
+      - name: Generate lowercase image name
+        id: image
+        shell: bash
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+
+          echo "======================================"
+          echo "Repository : ${GITHUB_REPOSITORY}"
+          echo "Image      : ${IMAGE}"
+          echo "Tag        : ${GITHUB_SHA}"
+          echo "======================================"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
         uses: docker/login-action@v3
         with:
-          registry: ${{ env.REGISTRY }}
+          registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push image
-        uses: docker/build-push-action@v5
+      - name: Build and Push
+        uses: docker/build-push-action@v6
         with:
           context: ./app
           push: true
           tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+            ${{ steps.image.outputs.image }}:${{ github.sha }}
+            ${{ steps.image.outputs.image }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
-      # Ephemeral cluster created inside the runner. This proves the full
-      # build -> image -> deploy -> verify path end-to-end in CI. In a real
-      # environment this step would instead point kubectl at a persistent
-      # staging/prod cluster (self-hosted runner or OIDC-authenticated
-      # cloud cluster) rather than creating a throwaway one per run.
-      - name: Create kind cluster
-        uses: helm/kind-action@v1
-        with:
-          cluster_name: ci-cluster
+  # ============================================================
+  # DEPLOY TO LOCAL KIND CLUSTER
+  # ============================================================
+  deploy:
+    name: Deploy to Kind
+    needs: build
 
-      - name: Set image tag with kustomize
+    # IMPORTANT:
+    # This runner must be installed on the same machine/WSL
+    # where the devops-challenge Kind cluster exists.
+    runs-on: self-hosted
+
+    steps:
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ----------------------------------------------------------
+      # Verify Docker
+      # ----------------------------------------------------------
+      - name: Verify Docker
+        shell: bash
         run: |
-          cd k8s
-          kustomize edit set image IMAGE_PLACEHOLDER=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          set -e
 
-      - name: Deploy to cluster
-        run: |
-          kubectl apply -k k8s/
-          kubectl -n devops-challenge rollout status deployment/redis --timeout=90s
-          kubectl -n devops-challenge rollout status deployment/backend --timeout=90s
+          docker version
+          docker ps
 
-      - name: Smoke test
+      # ----------------------------------------------------------
+      # Verify Kind
+      # ----------------------------------------------------------
+      - name: Verify Kind cluster
+        shell: bash
         run: |
-          kubectl -n devops-challenge port-forward svc/backend-svc 8080:80 &
-          sleep 5
-          curl --fail --retry 5 --retry-delay 3 http://localhost:8080/
-          curl --fail http://localhost:8080/healthz
-          curl --fail http://localhost:8080/readyz
+          set -e
 
-      - name: Dump state on failure
-        if: failure()
+          echo "Kind clusters:"
+          kind get clusters
+
+          echo "Kind nodes:"
+          kind get nodes --name devops-challenge
+
+      # ----------------------------------------------------------
+      # Configure kubectl
+      # ----------------------------------------------------------
+      - name: Configure kubeconfig
+        shell: bash
         run: |
+          set -e
+
+          kind export kubeconfig --name devops-challenge
+
+          kubectl config use-context kind-devops-challenge
+
+          echo "Current context:"
+          kubectl config current-context
+
+          echo "Kubernetes nodes:"
+          kubectl get nodes
+
+      # ----------------------------------------------------------
+      # Verify namespace
+      # ----------------------------------------------------------
+      - name: Verify namespace
+        shell: bash
+        run: |
+          kubectl get namespace devops-challenge
+
+      # ----------------------------------------------------------
+      # Create/update GHCR pull secret
+      # ----------------------------------------------------------
+      - name: Configure GHCR authentication
+        shell: bash
+        env:
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+
+          kubectl -n devops-challenge create secret docker-registry ghcr-secret \
+            --docker-server=ghcr.io \
+            --docker-username="${GHCR_USERNAME}" \
+            --docker-password="${GHCR_TOKEN}" \
+            --docker-email="github-actions@github.com" \
+            --dry-run=client \
+            -o yaml | kubectl apply -f -
+
+      # ----------------------------------------------------------
+      # Deploy Redis + ConfigMap
+      # ----------------------------------------------------------
+      - name: Apply base Kubernetes resources
+        shell: bash
+        run: |
+          set -e
+
+          kubectl apply -f k8s/namespace.yaml
+          kubectl apply -f k8s/configmap.yaml
+          kubectl apply -f k8s/redis.yaml
+
+      # ----------------------------------------------------------
+      # Update backend image
+      # ----------------------------------------------------------
+      - name: Update backend image
+        shell: bash
+        run: |
+          set -e
+
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_SHA}"
+
+          echo "Deploying:"
+          echo "${IMAGE}"
+
+          kubectl -n devops-challenge set image \
+            deployment/backend \
+            backend="${IMAGE}"
+
+      # ----------------------------------------------------------
+      # Ensure GHCR pull secret exists on backend
+      # ----------------------------------------------------------
+      - name: Configure backend image pull secret
+        shell: bash
+        run: |
+          set -e
+
+          kubectl -n devops-challenge patch deployment backend \
+            --type='strategic' \
+            -p='{
+              "spec": {
+                "template": {
+                  "spec": {
+                    "imagePullSecrets": [
+                      {
+                        "name": "ghcr-secret"
+                      }
+                    ]
+                  }
+                }
+              }
+            }'
+
+      # ----------------------------------------------------------
+      # Wait for Redis
+      # ----------------------------------------------------------
+      - name: Wait for Redis
+        shell: bash
+        run: |
+          set -e
+
+          kubectl -n devops-challenge rollout status \
+            deployment/redis \
+            --timeout=180s
+
+      # ----------------------------------------------------------
+      # Wait for Backend
+      # ----------------------------------------------------------
+      - name: Wait for Backend
+        shell: bash
+        run: |
+          set -e
+
+          kubectl -n devops-challenge rollout status \
+            deployment/backend \
+            --timeout=180s
+
+      # ----------------------------------------------------------
+      # Verify deployment
+      # ----------------------------------------------------------
+      - name: Verify deployment
+        shell: bash
+        run: |
+          set -e
+
+          echo "======================================"
+          echo "DEPLOYMENTS"
+          echo "======================================"
+
+          kubectl -n devops-challenge get deployments
+
+          echo "======================================"
+          echo "PODS"
+          echo "======================================"
+
           kubectl -n devops-challenge get pods -o wide
-          kubectl -n devops-challenge describe pods
-          kubectl -n devops-challenge logs -l app=backend --tail=100
+
+          echo "======================================"
+          echo "SERVICES"
+          echo "======================================"
+
+          kubectl -n devops-challenge get services
+
+          echo "======================================"
+          echo "BACKEND IMAGE"
+          echo "======================================"
+
+          kubectl -n devops-challenge get deployment backend \
+            -o jsonpath='{.spec.template.spec.containers[0].image}'
+
+          echo
+
+      # ----------------------------------------------------------
+      # Health check
+      # ----------------------------------------------------------
+      - name: Backend health check
+        shell: bash
+        run: |
+          set -e
+
+          kubectl -n devops-challenge run ci-health-check \
+            --rm \
+            -i \
+            --restart=Never \
+            --image=curlimages/curl \
+            -- \
+            curl -fsS http://backend-svc/healthz
+
+          echo
+
+      - name: Backend readiness check
+        shell: bash
+        run: |
+          set -e
+
+          kubectl -n devops-challenge run ci-readiness-check \
+            --rm \
+            -i \
+            --restart=Never \
+            --image=curlimages/curl \
+            -- \
+            curl -fsS http://backend-svc/readyz
+
+          echo
