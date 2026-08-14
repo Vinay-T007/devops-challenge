@@ -1,0 +1,10 @@
+
+# GitHub Actions self-hosted runner
+actions-runner/
+
+# Generated Kubernetes state exports
+all.yaml
+current-backend.yaml
+current-redis.yaml
+current-backend-svc.yaml
+current-redis-svc.yaml

@@ -4,8 +4,5 @@ metadata:
   name: backend-config
   namespace: devops-challenge
 data:
-  # NOTE: this must match the Redis Service name (redis-svc) exactly.
-  # During the failure-simulation segment, this value gets changed to
-  # a typo'd value to reproduce a database-connectivity failure.
-  REDIS_HOST: "redis-svc"
+  REDIS_HOST: redis-svc
   REDIS_PORT: "6379"
