@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backend-config
+  namespace: devops-challenge
+data:
+  # Intentional typo to simulate a real-world misconfiguration:
+  # someone renamed the redis service but forgot to update this value.
+  REDIS_HOST: "redis-svc-typo"
+  REDIS_PORT: "6379"

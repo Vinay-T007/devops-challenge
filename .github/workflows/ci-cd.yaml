@@ -1,0 +1,71 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./app
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+
+      # Ephemeral cluster created inside the runner. This proves the full
+      # build -> image -> deploy -> verify path end-to-end in CI. In a real
+      # environment this step would instead point kubectl at a persistent
+      # staging/prod cluster (self-hosted runner or OIDC-authenticated
+      # cloud cluster) rather than creating a throwaway one per run.
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: ci-cluster
+
+      - name: Set image tag with kustomize
+        run: |
+          cd k8s
+          kustomize edit set image IMAGE_PLACEHOLDER=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+
+      - name: Deploy to cluster
+        run: |
+          kubectl apply -k k8s/
+          kubectl -n devops-challenge rollout status deployment/redis --timeout=90s
+          kubectl -n devops-challenge rollout status deployment/backend --timeout=90s
+
+      - name: Smoke test
+        run: |
+          kubectl -n devops-challenge port-forward svc/backend-svc 8080:80 &
+          sleep 5
+          curl --fail --retry 5 --retry-delay 3 http://localhost:8080/
+          curl --fail http://localhost:8080/healthz
+          curl --fail http://localhost:8080/readyz
+
+      - name: Dump state on failure
+        if: failure()
+        run: |
+          kubectl -n devops-challenge get pods -o wide
+          kubectl -n devops-challenge describe pods
+          kubectl -n devops-challenge logs -l app=backend --tail=100
